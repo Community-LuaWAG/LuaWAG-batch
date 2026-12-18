@@ -15,6 +15,9 @@ compile_commands.json
 /_deps/
 /CMakeUserPresets.json
 
+# ---- 本机内部文档（不入公开仓库）----
+/DevelopDocuments/
+
 # ---- 运行日志与诊断输出 ----
 *.log
 /debug/
