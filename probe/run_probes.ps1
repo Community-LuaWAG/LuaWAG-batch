@@ -5,7 +5,7 @@
 #    powershell -ExecutionPolicy Bypass -File probe/run_probes.ps1
 #    powershell -ExecutionPolicy Bypass -File probe/run_probes.ps1 -BuildDir debug-with-deps
 #
-#  前置：已经构建出 build/<BuildDir>/bin/LuaWAG-Luminosa-ver*/LuaWAG.exe
+#  前置：已经构建出 build/<BuildDir>/bin/LuaWAG-Luminosa-ver*/LuaWAG-batch.exe
 #  本脚本不修改源码；临时安装根放在 build/<BuildDir>/probe-root（已被 git 忽略）。
 # =============================================================================
 
@@ -88,7 +88,7 @@ New-Item -ItemType Directory -Path $projectDir -Force | Out-Null
 Copy-Item -Path (Join-Path $root "probe\project\main.lua") `
     -Destination (Join-Path $projectDir "main.lua") -Force
 
-$engine = Join-Path $stage "LuaWAG.exe"
+$engine = Join-Path $stage "LuaWAG-batch.exe"
 $log = Join-Path $stage "engine.log"
 $fullLog = Join-Path $stage "engine.full.log"
 Remove-Item -LiteralPath $log, $fullLog -Force -ErrorAction SilentlyContinue
@@ -126,7 +126,7 @@ $l3Cases = @(
     @{ Name = "duplicate_field";   Need = "shared 与 columns" },
     @{ Name = "length_mismatch";   Need = "长度不匹配" },
     @{ Name = "hit_mixed";         Need = "半径混用" },
-    @{ Name = "unregistered_class"; Need = "未注册" },
+    @{ Name = "unregistered_class"; Need = "spawn_batch 的 class" },
     @{ Name = "pool_full";         Need = "已满" },
     @{ Name = "kill_dead";         Need = "容器句柄无效" },
     @{ Name = "kill_non_table";    Need = "handles 必须是数组" }
@@ -144,7 +144,7 @@ New-Item -ItemType Directory -Path $l3ProjectDir -Force | Out-Null
 Copy-Item -Path (Join-Path $root "probe\failure\main.lua") `
     -Destination (Join-Path $l3ProjectDir "main.lua") -Force
 
-$l3Engine = Join-Path $l3Stage "LuaWAG.exe"
+$l3Engine = Join-Path $l3Stage "LuaWAG-batch.exe"
 Write-Host "=== 运行 L3 失败探针 ==="
 foreach ($case in $l3Cases) {
     $log = Join-Path $l3Stage "engine.log"

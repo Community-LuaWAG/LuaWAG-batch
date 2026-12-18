@@ -154,7 +154,7 @@ ALTERNATIVE B - Public Domain (www.unlicense.org)
 
 ## 7. Windows 运行时 DLL
 
-Release 产物除 `LuaWAG.exe` 外，还会带上以下运行时 DLL。  
+Release 产物除 `LuaWAG-batch.exe` 外，还会带上以下运行时 DLL。  
 它们不是 LuaWAG 源码的一部分，而是 MSYS2 UCRT64、SDL3 与 LuaJIT 的运行时依赖。
 
 | DLL | 来源 / 用途 | 许可证 |

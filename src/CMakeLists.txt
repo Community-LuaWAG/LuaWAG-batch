@@ -53,6 +53,10 @@ add_subdirectory(diagnostics)
 
 add_executable(LuaWAG main.cpp)
 
+# 产物名固定带本仓库变体名；内部 CMake 目标仍叫 LuaWAG，避免改动
+# 所有 target_link_libraries / TARGET_FILE 的引用。
+set_target_properties(LuaWAG PROPERTIES OUTPUT_NAME "LuaWAG-batch")
+
 # Steam 构建：把运行库放到 exe 同目录，并让 main.cpp 看到 WAG_HAVE_STEAM。
 if(TARGET wag_steam)
     target_link_libraries(LuaWAG PRIVATE wag_steam)

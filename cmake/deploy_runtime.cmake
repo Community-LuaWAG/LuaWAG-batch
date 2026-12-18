@@ -66,7 +66,7 @@ endif()
 #
 # 【[?] 安装布局尚未定】
 #   已知的约定是：
-#       <安装根>/LuaWAG.exe
+#       <安装根>/LuaWAG-batch.exe
 #       <安装根>/Luminosa/WagLib/*.lua
 #   ⇒ 而"<安装根>"与 CMAKE_INSTALL_PREFIX 的关系、以及
 #     "<引擎工具>"（与 exe 同级、独立目录）怎么摆，都没有决策过。

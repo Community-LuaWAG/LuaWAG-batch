@@ -81,7 +81,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 # 【目录形状（2026-11-16 定）】
 #     bin/
 #     ├─ LuaWAG-Luminosa-ver<版本>/     ← 运行框架 = 引擎 + 脚本库
-#     │   ├─ LuaWAG.exe / *.dll
+#     │   ├─ LuaWAG-batch.exe / *.dll
 #     │   ├─ Luminosa/{WagLib,Lumi,Nosa,Project}
 #     │   └─ debug/                     ← 诊断导出（在 exe 旁边）
 #     └─ Tools/                         ← 给作者用的工具（与框架**并行**）
