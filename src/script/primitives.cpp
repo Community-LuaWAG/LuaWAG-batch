@@ -40,6 +40,8 @@
 
 #include <string_view>
 #include <algorithm>
+#include <cstddef>
+#include <cstdio>
 #include <filesystem>
 #include <cmath>
 #include <cstdint>
@@ -2900,9 +2902,12 @@ bool is_spawn_key(std::string_view k) {
 /// · `img == 0`：没有贴图 ⇒ frame 根本不参与发射（不制造噪音）；
 /// · 帧数为 0：句柄已失效 ⇒ 那是 那条错误，不在这里重复报。
 ///
-/// @return true = 合法（可以写入）；false = 越界（已记 L2，调用方**不要写**）
+/// @param log_warning false 时只复用判断，不重复记 L2（批量入口的分配前
+///   预校验已经按容器记过一次，第二趟不能再刷一遍）。
+/// @return true = 合法（可以写入）；false = 越界（默认已记 L2，调用方**不要写**）
 bool container_frame_is_legal(wag::engine& eng, std::uint32_t img,
-                              std::uint32_t frame) {
+                              std::uint32_t frame,
+                              bool log_warning = true) {
     if (img == 0u) {
         return true;
     }
@@ -2910,16 +2915,20 @@ bool container_frame_is_legal(wag::engine& eng, std::uint32_t img,
     if (n == 0u || frame < n) {
         return true;
     }
-    log::warn("script", log::format(
-        "frame 越界（本次写入不生效）",
-        "图片句柄 " + std::to_string(img) + " 的帧数 n = " + std::to_string(n) +
-            "，frame = " + std::to_string(frame) +
-            "；合法集合是 [0, n)（普通图片 n = 1，）"));
+    if (log_warning) {
+        log::warn("script", log::format(
+            "frame 越界（本次写入不生效）",
+            "图片句柄 " + std::to_string(img) + " 的帧数 n = " + std::to_string(n) +
+                "，frame = " + std::to_string(frame) +
+                "；合法集合是 [0, n)（普通图片 n = 1，）"));
+    }
     return false;
 }
 
-/// 解析 hit 表（的三种形状）；不合法 ⇒ L2
-hit_entry parse_hit(lua_State* L, int t) {
+/// 解析 hit 表（的三种形状）；不合法 ⇒ L2。
+/// require_ellipse_radii=false 是 spawn_batch 的逐容器模式：
+/// 椭圆半径由 columns.hit_rx / hit_ry 提供，公共 hit 只提供 kind / ox / oy。
+hit_entry parse_hit_impl(lua_State* L, int t, bool require_ellipse_radii) {
     table_reader r{L, t};
 
     lua_getfield(L, t, "kind");
@@ -2934,13 +2943,15 @@ hit_entry parse_hit(lua_State* L, int t) {
         e.kind = hit_kind::point;
     } else if (kind == "ellipse") {
         e.kind = hit_kind::ellipse;
-        const double rx = r.number("rx", -1.0);
-        const double ry = r.number("ry", -1.0);
-        if (!(rx >= 0.0) || !(ry >= 0.0)) {
-            luaL_error(L, "hit.rx / hit.ry 必须是 ≥0 的数");
+        if (require_ellipse_radii) {
+            const double rx = r.number("rx", -1.0);
+            const double ry = r.number("ry", -1.0);
+            if (!(rx >= 0.0) || !(ry >= 0.0)) {
+                luaL_error(L, "hit.rx / hit.ry 必须是 ≥0 的数");
+            }
+            e.a = static_cast<float>(rx);
+            e.b = static_cast<float>(ry);
         }
-        e.a = static_cast<float>(rx);
-        e.b = static_cast<float>(ry);
     } else if (kind == "rect") {
         e.kind = hit_kind::rect;
         const double w = r.number("w", -1.0);
@@ -2958,6 +2969,157 @@ hit_entry parse_hit(lua_State* L, int t) {
     e.ox = static_cast<float>(r.number("ox", 0.0));
     e.oy = static_cast<float>(r.number("oy", 0.0));
     return e;
+}
+
+/// 单颗 spawn 的原有入口：椭圆半径必须在公共 hit 表里。
+hit_entry parse_hit(lua_State* L, int t) {
+    return parse_hit_impl(L, t, true);
+}
+
+// -----------------------------------------------------------------------------
+//  spawn_batch 的输入词汇与校验工具
+//
+//  【边界】这里只认识容器字段与通用 hit，不认识 THSTGlib。
+//  【顺序】结构 → shared 解析 → class → img/hit → 逐容器字段 → pool → 分配。
+//  【两趟】逐容器字段先全部预校验（不分配），再进入分配并回写。
+//   这样 L2 不会发生在已经创建了一部分容器之后；L3（池满）才可能中途终止。
+// -----------------------------------------------------------------------------
+
+/// columns 中允许出现的字段；顺序就是字段校验与回读顺序。
+enum class batch_column : int {
+    x = 0,
+    y,
+    vx,
+    vy,
+    rot,
+    sx,
+    sy,
+    z,
+    rgba,
+    frame,
+    blend,
+    vcolor,
+    tex_alpha,
+    hit_rx,
+    hit_ry,
+    count
+};
+
+constexpr std::size_t batch_column_count =
+    static_cast<std::size_t>(batch_column::count);
+constexpr const char* kBatchColumnNames[batch_column_count] = {
+    "x", "y", "vx", "vy", "rot", "sx", "sy", "z", "rgba",
+    "frame", "blend", "vcolor", "tex_alpha", "hit_rx", "hit_ry",
+};
+
+bool is_batch_column_key(std::string_view key) {
+    for (std::size_t i = 0; i < batch_column_count; ++i) {
+        if (key == kBatchColumnNames[i]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// 该 Lua 表中的字段存在且不是 nil。
+bool table_has_non_nil(lua_State* L, int index, const char* field) {
+    lua_getfield(L, index, field);
+    const bool present = !lua_isnil(L, -1);
+    lua_pop(L, 1);
+    return present;
+}
+
+/// 逐容器字段的通用定位文本：使用“个容器”，不使用弹幕量词/名词。
+void batch_field_where(char* out, std::size_t size, const char* field,
+                       lua_Integer i) {
+    std::snprintf(out, size,
+                  "spawn_batch 的 columns.%s（第 %lld 个容器）",
+                  field, static_cast<long long>(i));
+}
+
+[[noreturn]] void fail_spawn_batch_boundary(
+    const char* where, const char* got, const char* want, const char* sentence) {
+    wag::error_value e;
+    e.cls = wag::error_class::boundary_validation;
+    e.where = where;
+    e.got = got;
+    e.want = want;
+    e.sentence = sentence;
+    wag::fail_boundary(e);
+}
+
+/// columns 字段的数字读取；类型/有限性错误属于 L2。
+double batch_column_number(lua_State* L, int array_index, lua_Integer i,
+                           const char* field) {
+    lua_rawgeti(L, array_index, i);
+    if (!lua_isnumber(L, -1)) {
+        char where[128];
+        batch_field_where(where, sizeof(where), field, i);
+        luaL_error(L, "%s 必须是数字", where);
+    }
+    const double value = static_cast<double>(lua_tonumber(L, -1));
+    lua_pop(L, 1);
+    if (!std::isfinite(value)) {
+        char where[128];
+        batch_field_where(where, sizeof(where), field, i);
+        luaL_error(L, "%s 必须是有限数", where);
+    }
+    return value;
+}
+
+/// columns 字段的整数读取；类型/整数性/范围错误属于 L2。
+lua_Integer batch_column_integer(lua_State* L, int array_index, lua_Integer i,
+                                 const char* field, lua_Integer lo,
+                                 lua_Integer hi) {
+    lua_rawgeti(L, array_index, i);
+    if (!lua_isnumber(L, -1)) {
+        char where[128];
+        batch_field_where(where, sizeof(where), field, i);
+        luaL_error(L, "%s 必须是整数", where);
+    }
+    const lua_Number number = lua_tonumber(L, -1);
+    lua_pop(L, 1);
+    if (!std::isfinite(static_cast<double>(number)) ||
+        std::floor(static_cast<double>(number)) !=
+            static_cast<double>(number)) {
+        char where[128];
+        batch_field_where(where, sizeof(where), field, i);
+        luaL_error(L, "%s 必须是整数", where);
+    }
+    const lua_Integer value = static_cast<lua_Integer>(number);
+    if (value < lo || value > hi) {
+        char where[128];
+        batch_field_where(where, sizeof(where), field, i);
+        luaL_error(L, "%s 超出范围", where);
+    }
+    return value;
+}
+
+/// columns 的 hit 半径：有限、≥0（与 parse_hit 的椭圆半径口径一致）。
+double batch_column_hit_radius(lua_State* L, int array_index, lua_Integer i,
+                               const char* field) {
+    const double value = batch_column_number(L, array_index, i, field);
+    if (!(value >= 0.0)) {
+        char where[128];
+        batch_field_where(where, sizeof(where), field, i);
+        luaL_error(L, "%s 必须是 ≥0 的数", where);
+    }
+    return value;
+}
+
+/// 第二趟回读；第一趟已经完整校验过，所以这里不做任何可抛错的检查。
+double batch_raw_number(lua_State* L, int array_index, lua_Integer i) {
+    lua_rawgeti(L, array_index, i);
+    const double value = static_cast<double>(lua_tonumber(L, -1));
+    lua_pop(L, 1);
+    return value;
+}
+
+lua_Integer batch_raw_integer(lua_State* L, int array_index, lua_Integer i) {
+    lua_rawgeti(L, array_index, i);
+    const lua_Integer value = lua_tointeger(L, -1);
+    lua_pop(L, 1);
+    return value;
 }
 
 // -----------------------------------------------------------------------------
@@ -3238,6 +3400,362 @@ int l_container_spawn(lua_State* L) {
     }
 
     lua_pushinteger(L, static_cast<lua_Integer>(h));
+    return 1;
+}
+
+int l_container_spawn_batch(lua_State* L) {
+    auto& eng = engine_of(L);
+
+    const lua_Integer raw_pool =
+        read_handle_arg(L, 1, "spawn_batch 的 pool id");
+    if (raw_pool > 0xFFFFFFFFLL) {
+        return luaL_error(L, "spawn_batch 的 pool id 越界");
+    }
+
+    if (!lua_isnumber(L, 2)) {
+        return luaL_error(L, "spawn_batch 的 count 必须是正整数");
+    }
+    const lua_Number count_number = lua_tonumber(L, 2);
+    if (!std::isfinite(static_cast<double>(count_number)) ||
+        std::floor(static_cast<double>(count_number)) !=
+            static_cast<double>(count_number)) {
+        return luaL_error(L, "spawn_batch 的 count 必须是正整数");
+    }
+    const lua_Integer count = static_cast<lua_Integer>(count_number);
+    if (count < 1) {
+        return luaL_error(L, "spawn_batch 的 count 必须是正整数");
+    }
+
+    luaL_checktype(L, 3, LUA_TTABLE);
+    luaL_checktype(L, 4, LUA_TTABLE);
+    constexpr int shared_index = 3;
+    constexpr int columns_index = 4;
+
+    // ---- 结构：shared / columns 的键 -------------------------------------
+    lua_pushnil(L);
+    while (lua_next(L, shared_index) != 0) {
+        if (lua_type(L, -2) != LUA_TSTRING) {
+            luaL_error(L, "spawn_batch 的 shared 参数名必须是字符串");
+        }
+        const std::string_view key{lua_tostring(L, -2)};
+        if (!is_spawn_key(key)) {
+            luaL_error(L, "spawn_batch 的 shared 不认识参数 %s",
+                       std::string(key).c_str());
+        }
+        lua_pop(L, 1);
+    }
+
+    lua_pushnil(L);
+    while (lua_next(L, columns_index) != 0) {
+        if (lua_type(L, -2) != LUA_TSTRING) {
+            luaL_error(L, "spawn_batch 的 columns 字段名必须是字符串");
+        }
+        const std::string_view key{lua_tostring(L, -2)};
+        if (!is_batch_column_key(key)) {
+            luaL_error(L, "spawn_batch 的 columns 不认识字段 %s",
+                       std::string(key).c_str());
+        }
+        lua_pop(L, 1);
+    }
+
+    // ---- 结构：columns 字段数组的形状 / 长度 / 与 shared 的重复 ----------
+    int col_ref[batch_column_count] = {};
+    for (std::size_t c = 0; c < batch_column_count; ++c) {
+        const char* field = kBatchColumnNames[c];
+        lua_getfield(L, columns_index, field);
+        if (lua_isnil(L, -1)) {
+            lua_pop(L, 1);
+            continue;
+        }
+
+        if (table_has_non_nil(L, shared_index, field)) {
+            char where[128];
+            char got[128];
+            std::snprintf(where, sizeof(where), "spawn_batch 的 %s", field);
+            std::snprintf(got, sizeof(got),
+                          "%s 同时出现在 shared 与 columns", field);
+            fail_spawn_batch_boundary(
+                where, got, "同一字段只在一个输入里提供",
+                "spawn_batch 的 shared 与 columns 字段重复");
+        }
+
+        if (!lua_istable(L, -1)) {
+            luaL_error(L, "spawn_batch 的 columns.%s 必须是数组", field);
+        }
+
+        const lua_Integer length =
+            static_cast<lua_Integer>(lua_objlen(L, -1));
+        if (length != count) {
+            char got[160];
+            std::snprintf(got, sizeof(got),
+                          "columns.%s 长度 %lld，count %lld",
+                          field, static_cast<long long>(length),
+                          static_cast<long long>(count));
+            fail_spawn_batch_boundary(
+                "spawn_batch 的 columns", got,
+                "每个 columns 字段数组长度正好等于 count",
+                "spawn_batch 的字段数组长度不匹配");
+        }
+        col_ref[c] = lua_gettop(L);
+    }
+
+    // ---- shared 公共字段解析（值校验，尚未碰 class 注册）------------------
+    wag::container::container base{};
+    base.sx = 1.0f;
+    base.sy = 1.0f;
+    base.rgba = 0xFFFFFFFFu;
+    base.visible = 1;
+
+    table_reader r{L, shared_index};
+    base.x = static_cast<float>(r.number("x", 0.0));
+    base.y = static_cast<float>(r.number("y", 0.0));
+    base.vx = static_cast<float>(r.number("vx", 0.0));
+    base.vy = static_cast<float>(r.number("vy", 0.0));
+    base.rot = static_cast<float>(r.number("rot", 0.0));
+    base.sx = static_cast<float>(r.number("sx", 1.0));
+    base.sy = static_cast<float>(r.number("sy", 1.0));
+    base.z = static_cast<float>(r.number("z", 0.0));
+    base.layer = static_cast<std::int64_t>(r.integer(
+        "layer", 0, std::numeric_limits<std::int64_t>::min(),
+        std::numeric_limits<std::int64_t>::max()));
+    base.rgba =
+        static_cast<std::uint32_t>(r.integer("rgba", 0xFFFFFFFF, 0, 0xFFFFFFFF));
+    base.frame = static_cast<std::uint16_t>(r.integer("frame", 0, 0, 65535));
+    base.blend = static_cast<std::uint8_t>(r.integer("blend", 0, 0, 7));
+    base.vcolor = static_cast<std::uint8_t>(r.integer("vcolor", 0, 0, 3));
+    base.tex_alpha =
+        static_cast<std::uint8_t>(r.integer("tex_alpha", 0, 0, 1));
+    base.motion = static_cast<std::uint8_t>(r.integer("motion", 0, 0, 255));
+    base.group = static_cast<std::uint8_t>(r.integer("group", 0, 0, 255));
+    base.class_id = static_cast<std::uint16_t>(r.integer("class", 0, 0, 65535));
+
+    // ---- class 注册检查（先于 img / hit / 逐容器字段）----------------------
+    if (!eng.containers().classes().is_registered(base.class_id)) {
+        wag::error_value e;
+        e.cls = wag::error_class::boundary_validation;
+        e.where = "spawn_batch 的 class";
+        e.got = std::to_string(base.class_id) + "（未注册）";
+        e.want = "一个已注册的类（先 register_class）";
+        wag::fail_boundary(e);
+    }
+
+    // ---- img / 公共 hit ---------------------------------------------------
+    base.img = read_container_img(L, r, "spawn_batch", 0);
+    base.collides = r.boolean("collides", false) ? 1 : 0;
+    base.visible = r.boolean("visible", true) ? 1 : 0;
+
+    const bool hit_arrays_any =
+        col_ref[static_cast<std::size_t>(batch_column::hit_rx)] != 0 ||
+        col_ref[static_cast<std::size_t>(batch_column::hit_ry)] != 0;
+
+    bool has_hit = false;
+    bool hit_per_container = false;
+    hit_entry hit_base{};
+
+    lua_getfield(L, shared_index, "hit");
+    const bool has_hit_table = !lua_isnil(L, -1);
+    if (has_hit_table && !lua_istable(L, -1)) {
+        return luaL_error(L, "spawn_batch 的 hit 必须是表或 nil");
+    }
+
+    if (hit_arrays_any) {
+        if (!has_hit_table) {
+            return luaL_error(
+                L, "spawn_batch 的 hit_rx / hit_ry 需要 shared.hit.kind = \"ellipse\"");
+        }
+
+        const int hit_index = lua_gettop(L);
+        hit_base = parse_hit_impl(L, hit_index, false);
+        if (hit_base.kind != hit_kind::ellipse) {
+            return luaL_error(
+                L, "spawn_batch 的 hit_rx / hit_ry 只适用于 ellipse");
+        }
+
+        if (table_has_non_nil(L, hit_index, "rx") ||
+            table_has_non_nil(L, hit_index, "ry")) {
+            fail_spawn_batch_boundary(
+                "spawn_batch 的 hit",
+                "shared.hit 与 columns.hit_rx / hit_ry 同时提供",
+                "公共半径或逐容器半径，二选一",
+                "spawn_batch 的 ellipse 半径混用了公共值和逐容器数组");
+        }
+
+        if (col_ref[static_cast<std::size_t>(batch_column::hit_rx)] == 0 ||
+            col_ref[static_cast<std::size_t>(batch_column::hit_ry)] == 0) {
+            return luaL_error(
+                L, "spawn_batch 的 ellipse 需要同时提供 hit_rx 和 hit_ry");
+        }
+        hit_per_container = true;
+    } else if (has_hit_table) {
+        hit_base = parse_hit(L, lua_gettop(L));
+    }
+    lua_pop(L, 1); // shared.hit
+    has_hit = has_hit_table;
+
+    if (base.collides != 0 && !has_hit) {
+        return luaL_error(L, "spawn_batch: collides=true 但没有 hit");
+    }
+
+    auto ref = [&](batch_column field) -> int {
+        return col_ref[static_cast<std::size_t>(field)];
+    };
+
+    // ---- 逐容器字段预校验：不分配任何容器 --------------------------------
+    for (lua_Integer i = 1; i <= count; ++i) {
+        if (ref(batch_column::x) != 0) {
+            (void)batch_column_number(L, ref(batch_column::x), i, "x");
+        }
+        if (ref(batch_column::y) != 0) {
+            (void)batch_column_number(L, ref(batch_column::y), i, "y");
+        }
+        if (ref(batch_column::vx) != 0) {
+            (void)batch_column_number(L, ref(batch_column::vx), i, "vx");
+        }
+        if (ref(batch_column::vy) != 0) {
+            (void)batch_column_number(L, ref(batch_column::vy), i, "vy");
+        }
+        if (ref(batch_column::rot) != 0) {
+            (void)batch_column_number(L, ref(batch_column::rot), i, "rot");
+        }
+        if (ref(batch_column::sx) != 0) {
+            (void)batch_column_number(L, ref(batch_column::sx), i, "sx");
+        }
+        if (ref(batch_column::sy) != 0) {
+            (void)batch_column_number(L, ref(batch_column::sy), i, "sy");
+        }
+        if (ref(batch_column::z) != 0) {
+            (void)batch_column_number(L, ref(batch_column::z), i, "z");
+        }
+        if (ref(batch_column::rgba) != 0) {
+            (void)batch_column_integer(L, ref(batch_column::rgba), i, "rgba",
+                                       0, 0xFFFFFFFFLL);
+        }
+        const std::uint32_t frame =
+            ref(batch_column::frame) != 0
+                ? static_cast<std::uint32_t>(batch_column_integer(
+                      L, ref(batch_column::frame), i, "frame", 0, 65535))
+                : static_cast<std::uint32_t>(base.frame);
+        if (ref(batch_column::blend) != 0) {
+            (void)batch_column_integer(L, ref(batch_column::blend), i, "blend",
+                                       0, 7);
+        }
+        if (ref(batch_column::vcolor) != 0) {
+            (void)batch_column_integer(L, ref(batch_column::vcolor), i,
+                                       "vcolor", 0, 3);
+        }
+        if (ref(batch_column::tex_alpha) != 0) {
+            (void)batch_column_integer(L, ref(batch_column::tex_alpha), i,
+                                       "tex_alpha", 0, 1);
+        }
+        if (hit_per_container) {
+            (void)batch_column_hit_radius(
+                L, ref(batch_column::hit_rx), i, "hit_rx");
+            (void)batch_column_hit_radius(
+                L, ref(batch_column::hit_ry), i, "hit_ry");
+        }
+
+        // frame 的软回落仍属于 L2 日志，不抛错；这里按容器记一次。
+        (void)container_frame_is_legal(eng, base.img, frame);
+    }
+
+    // ---- pool 存在性；池满只在真正分配时按 L3 -----------------------------
+    const std::uint32_t pool_id = require_pool_id(
+        eng, static_cast<std::uint32_t>(raw_pool), "spawn_batch 的 pool id");
+    container_pool& pool = eng.containers().pool(pool_id);
+
+    // ---- 分配并回写 -------------------------------------------------------
+    lua_createtable(L, static_cast<int>(count), 0);
+    const int handles_index = lua_gettop(L);
+
+    for (lua_Integer i = 1; i <= count; ++i) {
+        wag::container::container c = base;
+        if (ref(batch_column::x) != 0) {
+            c.x = static_cast<float>(batch_raw_number(
+                L, ref(batch_column::x), i));
+        }
+        if (ref(batch_column::y) != 0) {
+            c.y = static_cast<float>(batch_raw_number(
+                L, ref(batch_column::y), i));
+        }
+        if (ref(batch_column::vx) != 0) {
+            c.vx = static_cast<float>(batch_raw_number(
+                L, ref(batch_column::vx), i));
+        }
+        if (ref(batch_column::vy) != 0) {
+            c.vy = static_cast<float>(batch_raw_number(
+                L, ref(batch_column::vy), i));
+        }
+        if (ref(batch_column::rot) != 0) {
+            c.rot = static_cast<float>(batch_raw_number(
+                L, ref(batch_column::rot), i));
+        }
+        if (ref(batch_column::sx) != 0) {
+            c.sx = static_cast<float>(batch_raw_number(
+                L, ref(batch_column::sx), i));
+        }
+        if (ref(batch_column::sy) != 0) {
+            c.sy = static_cast<float>(batch_raw_number(
+                L, ref(batch_column::sy), i));
+        }
+        if (ref(batch_column::z) != 0) {
+            c.z = static_cast<float>(batch_raw_number(
+                L, ref(batch_column::z), i));
+        }
+        if (ref(batch_column::rgba) != 0) {
+            c.rgba = static_cast<std::uint32_t>(batch_raw_integer(
+                L, ref(batch_column::rgba), i));
+        }
+        if (ref(batch_column::frame) != 0) {
+            c.frame = static_cast<std::uint16_t>(batch_raw_integer(
+                L, ref(batch_column::frame), i));
+        }
+        if (ref(batch_column::blend) != 0) {
+            c.blend = static_cast<std::uint8_t>(batch_raw_integer(
+                L, ref(batch_column::blend), i));
+        }
+        if (ref(batch_column::vcolor) != 0) {
+            c.vcolor = static_cast<std::uint8_t>(batch_raw_integer(
+                L, ref(batch_column::vcolor), i));
+        }
+        if (ref(batch_column::tex_alpha) != 0) {
+            c.tex_alpha = static_cast<std::uint8_t>(batch_raw_integer(
+                L, ref(batch_column::tex_alpha), i));
+        }
+
+        if (!container_frame_is_legal(eng, c.img, c.frame, false)) {
+            c.frame = 0;
+        }
+
+        handle h;
+        wag::container::container* slot = pool.try_allocate(h);
+        if (slot == nullptr) {
+            const std::string got = pool.full_message();
+            wag::error_value e;
+            e.cls = wag::error_class::boundary_validation;
+            e.where = "spawn_batch 的 pool id（池已满）";
+            e.got = got;
+            e.want = "更少的同时存活容器，或为该类另开一池";
+            e.sentence = "容器池已满";
+            wag::log::record("交界", "spawn_batch 拒绝了已满的池", got);
+            wag::fail_boundary(e);
+        }
+
+        *slot = c;
+        if (has_hit) {
+            hit_entry he = hit_base;
+            if (hit_per_container) {
+                he.a = static_cast<float>(batch_raw_number(
+                    L, ref(batch_column::hit_rx), i));
+                he.b = static_cast<float>(batch_raw_number(
+                    L, ref(batch_column::hit_ry), i));
+            }
+            pool.side_table().add(handle_index(h), he);
+        }
+
+        lua_pushinteger(L, static_cast<lua_Integer>(h));
+        lua_rawseti(L, handles_index, static_cast<int>(i));
+    }
+
     return 1;
 }
 
@@ -4820,6 +5338,8 @@ void register_primitives(state& st, wag::engine& eng) {
      lua_setfield(L, -2, "register_class"));
     (lua_pushcclosure(L, (&l_container_spawn), 0),
      lua_setfield(L, -2, "spawn"));
+    (lua_pushcclosure(L, (&l_container_spawn_batch), 0),
+     lua_setfield(L, -2, "spawn_batch"));
     (lua_pushcclosure(L, (&l_container_write), 0),
      lua_setfield(L, -2, "write"));
     (lua_pushcclosure(L, (&l_container_kill), 0),
