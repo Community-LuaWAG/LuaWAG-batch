@@ -119,4 +119,64 @@ if (-not $passed -or $process.ExitCode -ne 0) {
     throw "引擎冒烟未通过（leave probe-root: $stage）"
 }
 
+# -----------------------------------------------------------------------------
+#  ③ L3 失败探针：每个 case 独立进程，预期在触发后终止
+# -----------------------------------------------------------------------------
+$l3Cases = @(
+    @{ Name = "duplicate_field";   Need = "shared 与 columns" },
+    @{ Name = "length_mismatch";   Need = "长度不匹配" },
+    @{ Name = "hit_mixed";         Need = "半径混用" },
+    @{ Name = "unregistered_class"; Need = "未注册" },
+    @{ Name = "pool_full";         Need = "已满" },
+    @{ Name = "kill_dead";         Need = "容器句柄无效" },
+    @{ Name = "kill_non_table";    Need = "handles 必须是数组" }
+)
+
+$l3Stage = Join-Path $buildRoot "probe-l3-root"
+if (Test-Path $l3Stage) {
+    Remove-Item -LiteralPath $l3Stage -Recurse -Force
+}
+New-Item -ItemType Directory -Path $l3Stage -Force | Out-Null
+Copy-Item -Path (Join-Path $frameworkDir "*") -Destination $l3Stage -Recurse -Force
+
+$l3ProjectDir = Join-Path $l3Stage "Luminosa\Project"
+New-Item -ItemType Directory -Path $l3ProjectDir -Force | Out-Null
+Copy-Item -Path (Join-Path $root "probe\failure\main.lua") `
+    -Destination (Join-Path $l3ProjectDir "main.lua") -Force
+
+$l3Engine = Join-Path $l3Stage "LuaWAG.exe"
+Write-Host "=== 运行 L3 失败探针 ==="
+foreach ($case in $l3Cases) {
+    $log = Join-Path $l3Stage "engine.log"
+    $fullLog = Join-Path $l3Stage "engine.full.log"
+    Remove-Item -LiteralPath $log, $fullLog -Force -ErrorAction SilentlyContinue
+
+    $args = @(
+        "--root=$l3Stage",
+        "--no-focus-pause",
+        "--non-interactive",
+        "--start-node=$($case.Name)"
+    )
+    $p = Start-Process -FilePath $l3Engine -ArgumentList $args `
+        -WorkingDirectory $l3Stage -PassThru
+    $finished = $p.WaitForExit(30000)
+    if (-not $finished) {
+        Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+        throw "L3 探针超时：$($case.Name)"
+    }
+
+    $text = if (Test-Path $log) { Get-Content -LiteralPath $log -Raw } else { "" }
+    $hasBegin = $text -match [regex]::Escape("L3_PROBE BEGIN $($case.Name)")
+    $hasUnexpected = $text -match [regex]::Escape("L3_PROBE UNEXPECTED_SUCCESS $($case.Name)")
+    $hasExpected = $text -match [regex]::Escape($case.Need)
+    if (-not $hasBegin -or $hasUnexpected -or -not $hasExpected) {
+        Write-Host "--- engine.log tail ($($case.Name)) ---" -ForegroundColor Yellow
+        if (Test-Path $log) {
+            Get-Content -LiteralPath $log -Tail 60
+        }
+        throw "L3 探针未通过：$($case.Name)"
+    }
+    Write-Host ("  [{0,-18}] PASS" -f $case.Name) -ForegroundColor Green
+}
+
 Write-Host "PROBES PASS" -ForegroundColor Green
