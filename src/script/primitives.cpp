@@ -3424,13 +3424,11 @@ int l_container_write_batch(lua_State* L) {
     return 0;
 }
 
-int l_container_kill(lua_State* L) {
-    auto& eng = engine_of(L);
-    const lua_Integer raw = read_handle_arg(L, 1, "kill 的 handle");
-    const handle h = static_cast<handle>(raw);
-
+/// 单句柄 kill 的唯一内部路径；kill 与 kill_batch 共用。
+/// 这边只做 require + side_table 摘除 + 标记 dead，不提前 recycle。
+void kill_container_one(wag::engine& eng, handle h, const char* where) {
  // 【B 类 · 死句柄】原本 get ⇒ fail_internal ⇒ 终止
-    (void)require_container(eng, h, "kill 的 handle");
+    (void)require_container(eng, h, where);
 
     container_pool& pool = eng.containers().pool(handle_pool(h));
     const std::uint32_t index = handle_index(h);
@@ -3438,6 +3436,45 @@ int l_container_kill(lua_State* L) {
         pool.side_table().remove(index);
     }
     eng.containers().kill(h); // 标记 dead；帧末 recycle
+}
+
+int l_container_kill(lua_State* L) {
+    auto& eng = engine_of(L);
+    const lua_Integer raw = read_handle_arg(L, 1, "kill 的 handle");
+    const handle h = static_cast<handle>(raw);
+    kill_container_one(eng, h, "kill 的 handle");
+    return 0;
+}
+
+int l_container_kill_batch(lua_State* L) {
+    auto& eng = engine_of(L);
+
+ // 非表输入是结构错误，直接按已确认的 L3 处理（与单句柄 kill 的
+ // 读取路径分开，不能在这里退化为 luaL_checktype 的 L2）。
+    if (!lua_istable(L, 1)) {
+        wag::error_value e;
+        e.cls = wag::error_class::boundary_validation;
+        e.where = "kill_batch 的 handles";
+        e.got = luaL_typename(L, 1);
+        e.want = "句柄数组";
+        e.sentence = "kill_batch 的 handles 必须是数组";
+        wag::fail_boundary(e);
+    }
+
+    const lua_Integer n = static_cast<lua_Integer>(lua_objlen(L, 1));
+    for (lua_Integer i = 1; i <= n; ++i) {
+        char where[96];
+        std::snprintf(where, sizeof(where),
+                      "kill_batch 第 %lld 个 handle",
+                      static_cast<long long>(i));
+
+        lua_rawgeti(L, 1, i);
+        const lua_Integer raw =
+            read_handle_arg(L, lua_gettop(L), where);
+        lua_pop(L, 1);
+
+        kill_container_one(eng, static_cast<handle>(raw), where);
+    }
     return 0;
 }
 
@@ -4787,6 +4824,8 @@ void register_primitives(state& st, wag::engine& eng) {
      lua_setfield(L, -2, "write"));
     (lua_pushcclosure(L, (&l_container_kill), 0),
      lua_setfield(L, -2, "kill"));
+    (lua_pushcclosure(L, (&l_container_kill_batch), 0),
+     lua_setfield(L, -2, "kill_batch"));
     (lua_pushcclosure(L, (&l_container_alive), 0),
      lua_setfield(L, -2, "alive"));
     (lua_pushcclosure(L, (&l_container_count_live), 0),
