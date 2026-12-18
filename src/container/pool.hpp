@@ -25,6 +25,8 @@
 #include "container/container.hpp"
 #include "container/side_table.hpp"
 
+#include <bit>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <memory>
@@ -152,12 +154,20 @@ public:
 
     /// 遍历存活容器（渲染发射用）。
     /// 【口径】只回调 state == 1 的槽；dead（待回收）与空闲都不算。
-    /// 【代价】O(池容量) 的扫描（32767）；这是第一版，之后可以换成存活链表。
+    /// 【实现】池内私有位图，按槽位升序跳到下一个 set bit；
+    ///   不按数量切换实现（R21.1），不新增容器字段（R19 / R27）。
+    ///   【顺序】渲染器的 sequence 依赖收集顺序，因此这里必须保持槽位升序。
     template <typename Fn>
     void for_each_live(Fn&& fn) const {
-        for (std::uint32_t i = 0; i < pool_capacity; ++i) {
-            if (meta_[i].state == 1) {
-                fn(data_[i]);
+        for (std::size_t word = 0; word < live_bits_.size(); ++word) {
+            std::uint64_t bits = live_bits_[word];
+            while (bits != 0) {
+                const unsigned bit =
+                    static_cast<unsigned>(std::countr_zero(bits));
+                const std::uint32_t index =
+                    static_cast<std::uint32_t>(word * 64u + bit);
+                fn(data_[index]);
+                bits &= bits - 1;
             }
         }
     }
@@ -171,10 +181,19 @@ private:
 
     void check_warning_();
 
+    /// 与 state 的唯一置位/清位点配对；不经过其它路径改位图。
+    void set_live_bit_(std::uint32_t index) noexcept {
+        live_bits_[index >> 6] |= std::uint64_t{1} << (index & 63u);
+    }
+    void clear_live_bit_(std::uint32_t index) noexcept {
+        live_bits_[index >> 6] &= ~(std::uint64_t{1} << (index & 63u));
+    }
+
     std::uint32_t pool_id_;
     std::string name_;
     std::vector<container> data_;      ///< 容量恰为 pool_capacity（构造时一次性分配）
     std::vector<slot_meta> meta_;      ///< 与 data_ 同长
+    std::vector<std::uint64_t> live_bits_; ///< state==1 的存活位图；仅池内部索引
     std::vector<std::uint32_t> free_;  ///< 空闲下标（栈）
     std::vector<std::uint32_t> dead_;  ///< 本帧标记 dead 的下标（帧末回收）
     std::uint32_t alive_ = 0;          ///< 存活数 = 存活 + 已标记 dead

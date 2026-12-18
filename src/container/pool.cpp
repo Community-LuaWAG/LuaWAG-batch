@@ -83,6 +83,7 @@ container_pool::container_pool(std::uint32_t pool_id, std::string name)
  // 只 resize meta_ 会让第一次 spawn 就下标访问空 vector（灾难恢复时丢过这一行）。
     data_.resize(pool_capacity);
     meta_.resize(pool_capacity);
+    live_bits_.assign((pool_capacity + 63u) / 64u, 0u);
 
  // 空闲表从大到小填，于是 back() 先给出下标 0（诊断时更直观）
     free_.reserve(pool_capacity);
@@ -104,6 +105,7 @@ container* container_pool::try_allocate(handle& out) noexcept {
 
     slot_meta& m = meta_[idx];
     m.state = 1; // 存活
+    set_live_bit_(idx);
 
     container& c = data_[idx];
     reset_container(c);
@@ -210,6 +212,7 @@ void container_pool::kill(handle h) {
                       std::to_string(idx) + "（同一帧 kill 两次）");
     }
     m.state = 2;
+    clear_live_bit_(idx);
     dead_.push_back(idx);
  // alive_ 不变：标记 dead 的槽在帧末回收前仍然占用
 }
@@ -266,6 +269,7 @@ void container_pool::recycle_dead(std::vector<recycled_record>* out) {
                                            make_handle(pool_id_, idx, m.gen)});
         }
         m.state = 0;
+        // kill 时已经清过 live bit；这里不改位图（R21.2 的 dead 槽从不参与 live 遍历）。
         m.gen = next_gen(m.gen);
         free_.push_back(idx);
         --alive_;
